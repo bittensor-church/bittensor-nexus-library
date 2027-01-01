@@ -163,6 +163,16 @@ class RemoteExecutionException(AsyncHttpNeuronCommunicatorException):
     pass
 
 
+class CallbackRejectedException(AsyncHttpNeuronCommunicatorException):
+    """
+    Raised by a subnet's callback check to reject a callback, e.g. one with a bad signature.
+
+    A rejected callback does not complete its request, which keeps waiting for a valid callback until it times out.
+    """
+
+    pass
+
+
 class WeightSettingException(NexusException):
     """
     Raised when the weight setting actor fails when executing the weighing

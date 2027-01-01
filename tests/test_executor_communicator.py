@@ -5,8 +5,9 @@ import queue
 import threading
 from collections.abc import Callable
 from ipaddress import IPv4Address
-from typing import cast
+from typing import cast, override
 
+import httpx
 import pytest
 from fake_pylon_client import FailingMtlsAsyncPylonClientProvider, FakeAsyncPylonClientProvider
 from pydantic import BaseModel
@@ -20,19 +21,26 @@ from nexus._internal.actors.executor_communicator.async_http_neuron_communicator
 )
 from nexus.v1 import (
     AsyncHttpNeuronCommunicator,
+    AsyncHttpNeuronResponseEnvelope,
     AsyncHttpNeuronService,
+    CallbackCheck,
+    CallbackRejectedException,
     ContextId,
     EmbeddedExecutorCommunicator,
     EmbeddedExecutorFailureException,
     ExecutorFailureException,
     HttpBindEndpoint,
+    InMemoryPendingAsyncHttpRequestStore,
     InternalStateCorruptionException,
     MinerMtlsVerificationException,
+    PendingAsyncHttpRequest,
+    PendingAsyncHttpRequestStore,
     PipeToBus,
     ProcessedInput,
     RemoteExecutionException,
     RemoteRequestFailedException,
     RemoteResponseTimeoutException,
+    RequestId,
     Routed,
     UnsupportedAxonProtocolException,
 )
@@ -118,6 +126,8 @@ def communicator_factory(
         callback_url_override: str | None = None,
         target_path: str = DEFAULT_SERVICE_PATH,
         response_path: str = DEFAULT_RESPONSE_PATH,
+        pending_request_store: PendingAsyncHttpRequestStore | None = None,
+        callback_check: CallbackCheck[CommunicatorInput, CommunicatorOutput] | None = None,
     ) -> Communicator:
         return AsyncHttpNeuronCommunicator[CommunicatorInput, CommunicatorOutput](
             communicator_id,
@@ -131,6 +141,8 @@ def communicator_factory(
             input_model=CommunicatorInput,
             output_model=CommunicatorOutput,
             async_pylon_client_provider=FakeAsyncPylonClientProvider(),
+            pending_request_store=pending_request_store,
+            callback_check=callback_check,
         )
 
     return _build
@@ -439,3 +451,68 @@ def test_async_http_neuron_communicator_emits_error_on_mtls_verification_failure
     failure = setup.processed_collector.received_events[0].payload
     assert isinstance(failure.output, ExecutorFailureException)
     assert isinstance(failure.output.executor_error, MinerMtlsVerificationException)
+
+
+class RecordingPendingRequestStore(InMemoryPendingAsyncHttpRequestStore):
+    def __init__(self) -> None:
+        super().__init__()
+        self.request_ids: list[RequestId] = []
+
+    @override
+    def put(self, request: PendingAsyncHttpRequest) -> None:
+        super().put(request)
+        self.request_ids.append(request.request_id)
+
+
+def test_async_http_neuron_communicator_accepts_valid_callback_after_rejected_one(
+    async_http_neuron_service_factory: ServiceFactory,
+    communicator_factory: CommunicatorFactory,
+    transform_actor_test_setup_factory: TransformActorTestSetupFactory,
+    response_listener: ResponseListener,
+) -> None:
+    release_service = threading.Event()
+    checked: list[tuple[Routed[CommunicatorInput], CommunicatorOutput]] = []
+
+    def process(payload: CommunicatorInput) -> CommunicatorOutput:
+        release_service.wait(timeout=3.0)
+        return CommunicatorOutput(text=payload.text.upper())
+
+    def check(request: Routed[CommunicatorInput], output: CommunicatorOutput) -> None:
+        checked.append((request, output))
+        if output.text != request.input.text.upper():
+            raise CallbackRejectedException(f"forged output {output.text!r}")
+
+    store = RecordingPendingRequestStore()
+    service = async_http_neuron_service_factory(processor=process)
+    _, callback_base_url = response_listener
+
+    with service.running():
+        communicator = communicator_factory(
+            communicator_id="communicator-callback-check",
+            total_processing_timeout=datetime.timedelta(seconds=5.0),
+            pending_request_store=store,
+            callback_check=check,
+        )
+        setup = transform_actor_test_setup_factory(communicator)
+        neuron = build_test_neuron(port=service.bound_port)
+        routed_input = Routed(input=CommunicatorInput(text="hello"), target=neuron)
+
+        with setup.running():
+            setup.send(input_payload=routed_input)
+            wait_until(lambda: len(store.request_ids) == 1, timeout=2.0)
+            forged = AsyncHttpNeuronResponseEnvelope(request_id=store.request_ids[0], output={"text": "FORGED"})
+            forged_response = httpx.post(
+                f"{callback_base_url}{DEFAULT_RESPONSE_PATH}",
+                content=forged.model_dump_json(),
+                headers={"Content-Type": "application/json"},
+            )
+            release_service.set()
+            wait_until(lambda: len(setup.processed_collector.received_events) == 1, timeout=3.0)
+
+        assert forged_response.status_code == 403
+        assert setup.processed_collector.received_events[0].payload == ProcessedInput(
+            input=routed_input,
+            output=CommunicatorOutput(text="HELLO"),
+        )
+        assert [request for request, _ in checked] == [routed_input, routed_input]
+        assert len(setup.error_collector.received_events) == 0

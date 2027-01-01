@@ -71,6 +71,23 @@ communication. mTLS is enabled when both cert env vars are present; plain HTTP i
 | `VALIDATOR_NEURONS_FILE` | Path to a local neurons JSON file — bypasses chain lookup, disables mTLS; intended for local dev only |
 | `VALIDATOR_NEURON_CONNECTION_KEEPALIVE_EXPIRY` | Seconds an idle connection to a neuron stays pooled before being closed (default 60) |
 
+## Callback checks
+
+`AsyncHttpNeuronCommunicator` completes a request only when the neuron's callback carries output that matches the
+output model. A subnet can add its own check with `callback_check`, for example that the output is signed by the
+hotkey the request was sent to:
+
+```python
+def check_signature(request: Routed[Task], output: TaskResult) -> None:
+    if not verify(output.signature, output.signed_fields(), request.target.hotkey):
+        raise CallbackRejectedException("output is not signed by the target neuron")
+```
+
+A callback that fails gets an error reply (`400` for a malformed one, `403` for a rejected one) and the request keeps
+waiting for a valid callback until its `total_processing_timeout`, so a forged callback can't end a request the real
+neuron may still complete. With a check set, callbacks that report an error are rejected as well, since they can't be
+verified. The check runs on the callback server thread and must be thread-safe.
+
 ## Validator wiring
 
 `NexusValidator` discovers runtime components from `connect(...)` calls. Each source has at most one primary target and

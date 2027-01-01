@@ -7,6 +7,7 @@ from nexus._internal.actors.executor_communicator import (
     AsyncHttpNeuronRequestEnvelope,
     AsyncHttpNeuronResponseEnvelope,
     AsyncHttpNeuronService,
+    CallbackCheck,
     CommunicatorActor,
     ExecutorCommunicator,
     HttpBindEndpoint,
@@ -32,6 +33,7 @@ from nexus._internal.actors.executor_communicator.openrouter_inference_communica
 )
 from nexus._internal.utils.exceptions import (
     AsyncHttpNeuronCommunicatorException,
+    CallbackRejectedException,
     NeuronAddressInvalidException,
     RemoteExecutionException,
     RemoteRequestFailedException,
@@ -46,9 +48,11 @@ __all__ = [
     "AsyncHttpNeuronCommunicator",
     "AsyncHttpNeuronCommunicatorActor",
     "AsyncHttpNeuronCommunicatorException",
+    "CallbackRejectedException",
     "AsyncHttpNeuronRequestEnvelope",
     "AsyncHttpNeuronResponseEnvelope",
     "AsyncHttpNeuronService",
+    "CallbackCheck",
     "CommunicatorActor",
     "EmbeddedExecutorCommunicator",
     "EmbeddedExecutorCommunicatorActor",

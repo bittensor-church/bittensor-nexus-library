@@ -3,9 +3,13 @@ Callback HTTP server runtime for `AsyncHttpNeuronCommunicator`.
 
 This module owns the small web server that receives asynchronous callback responses
 from remote executors (neurons). It exposes a single POST endpoint, validates the
-callback envelope, resolves the corresponding pending request, and emits either:
+callback envelope, its output and the optional subnet-supplied callback check, and only then
+resolves the corresponding pending request and emits either:
 - `processed` callbacks for successfully parsed output payloads, or
-- executor-failure callbacks on `processed` for remote execution and response-shape failures.
+- executor-failure callbacks on `processed` for remote execution failures.
+
+A callback that fails validation gets an error reply and leaves its request pending, so a
+malformed or forged callback can't end a request that a valid callback may still complete.
 """
 
 from __future__ import annotations
@@ -23,18 +27,20 @@ from litestar.response import Response
 from pydantic import BaseModel, ValidationError
 from pylon_client.artanis import Port
 
+from nexus._internal.core.runtime.context_store_types import ContextId
 from nexus._internal.logging_utils import get_logger, host_friendly_logging_config
 from nexus._internal.utils.exceptions import (
+    CallbackRejectedException,
     RemoteExecutionException,
     ResponseInvalidException,
     ResponseValidationException,
 )
 
-from .async_http_protocol import AsyncHttpNeuronResponseEnvelope
+from .async_http_protocol import AsyncHttpNeuronResponseEnvelope, RequestId
 from .common import NormalizedHttpPath
 from .http_server_lifecycle import start_uvicorn_server, stop_uvicorn_server
 from .pending_requests import PendingAsyncHttpRequestStore
-from .runtime_callbacks import CommunicatorErrorCallback, CommunicatorProcessedCallback
+from .runtime_callbacks import CommunicatorCallbackCheck, CommunicatorErrorCallback, CommunicatorProcessedCallback
 
 logger = get_logger(__name__)
 
@@ -57,6 +63,7 @@ class CallbackHttpServerRuntimeDependencies[OutputModel: BaseModel]:
     pending_request_store: PendingAsyncHttpRequestStore
     processed_callback: CommunicatorProcessedCallback[OutputModel]
     error_callback: CommunicatorErrorCallback
+    callback_check: CommunicatorCallbackCheck[OutputModel] | None
 
 
 @dataclass(frozen=True)
@@ -89,6 +96,7 @@ class CallbackHttpServerRuntime[OutputModel: BaseModel]:
     pending_request_store: PendingAsyncHttpRequestStore
     processed_callback: CommunicatorProcessedCallback[OutputModel]
     error_callback: CommunicatorErrorCallback
+    callback_check: CommunicatorCallbackCheck[OutputModel] | None
     shutdown_join_timeout_seconds: float
 
     @staticmethod
@@ -112,6 +120,7 @@ class CallbackHttpServerRuntime[OutputModel: BaseModel]:
             pending_request_store=dependencies.pending_request_store,
             processed_callback=dependencies.processed_callback,
             error_callback=dependencies.error_callback,
+            callback_check=dependencies.callback_check,
         )
 
         server, server_thread, bound_port = start_uvicorn_server(
@@ -136,6 +145,7 @@ class CallbackHttpServerRuntime[OutputModel: BaseModel]:
             pending_request_store=dependencies.pending_request_store,
             processed_callback=dependencies.processed_callback,
             error_callback=dependencies.error_callback,
+            callback_check=dependencies.callback_check,
             shutdown_join_timeout_seconds=startup.shutdown_join_timeout_seconds,
         )
 
@@ -148,6 +158,7 @@ class CallbackHttpServerRuntime[OutputModel: BaseModel]:
         pending_request_store: PendingAsyncHttpRequestStore,
         processed_callback: CommunicatorProcessedCallback[OutputModelT],
         error_callback: CommunicatorErrorCallback,
+        callback_check: CommunicatorCallbackCheck[OutputModelT] | None,
     ) -> Any:
         """
         Build the Litestar app serving the callback endpoint.
@@ -175,6 +186,7 @@ class CallbackHttpServerRuntime[OutputModel: BaseModel]:
                     pending_request_store=pending_request_store,
                     processed_callback=processed_callback,
                     error_callback=error_callback,
+                    callback_check=callback_check,
                 )
                 return Response(
                     content=response_body,
@@ -198,17 +210,24 @@ class CallbackHttpServerRuntime[OutputModel: BaseModel]:
         pending_request_store: PendingAsyncHttpRequestStore,
         processed_callback: CommunicatorProcessedCallback[OutputModelT],
         error_callback: CommunicatorErrorCallback,
+        callback_check: CommunicatorCallbackCheck[OutputModelT] | None,
     ) -> tuple[int, str]:
         """
         Parse and handle one callback request body.
+
+        A callback completes its pending request only once it has passed every check, so a malformed or forged
+        callback can't end a request: the request keeps waiting for a valid callback until it times out.
 
         Returns:
             `(status_code, response_body)` to be returned by the HTTP endpoint.
 
         Behavior:
             - Invalid envelope JSON -> `400`
-            - Unknown request id -> `404`
-            - Remote-side error/invalid output -> emit executor failure on `processed`, return `202`
+            - Unknown, completed or expired request id -> `404`
+            - Missing or invalid output -> `400`, the request keeps waiting
+            - Rejected by the callback check -> `403`, the request keeps waiting
+            - Remote-side error -> emit executor failure on `processed`, return `202`; with a callback check the
+              error can't be verified, so it is rejected with `403` and the request keeps waiting
             - Valid output payload -> emit processed output, return `202`
 
         """
@@ -220,42 +239,84 @@ class CallbackHttpServerRuntime[OutputModel: BaseModel]:
             logger.warning("Failed parsing communicator callback body.", exc_info=exc)
             return 400, "Invalid callback body\n"
 
-        pending_request = pending_request_store.pop(envelope.request_id)
+        pending_request = pending_request_store.get(envelope.request_id)
         if pending_request is None:
-            logger.warning(
-                "Unknown callback request_id=%s in communicator=%s; dropping callback.",
-                envelope.request_id,
-                communicator_id,
-            )
-            return 404, "Unknown request_id\n"
-
-        if envelope.error is not None:
-            error_callback.emit_executor_error(
-                pending_request.ctx_id,
-                RemoteExecutionException(f"Remote returned error for request {envelope.request_id}: {envelope.error}"),
-            )
-            return 202, "accepted\n"
-
-        if envelope.output is None:
-            error_callback.emit_executor_error(
-                pending_request.ctx_id,
-                ResponseInvalidException(f"Remote response for request {envelope.request_id} did not include output."),
-            )
-            return 202, "accepted\n"
+            return CallbackHttpServerRuntime._unknown_request(envelope.request_id, communicator_id)
 
         try:
-            parsed_output = output_model.model_validate(envelope.output)
-        except ValidationError as exc:
-            error_callback.emit_executor_error(
-                pending_request.ctx_id,
-                ResponseValidationException(
-                    f"Remote response validation failed for request {envelope.request_id}: {exc}"
-                ),
+            outcome = CallbackHttpServerRuntime._validate_callback(
+                envelope=envelope,
+                ctx_id=pending_request.ctx_id,
+                output_model=output_model,
+                callback_check=callback_check,
             )
-            return 400, "Invalid callback payload\n"
+        except (ResponseInvalidException, ResponseValidationException) as exc:
+            logger.warning("Invalid callback in communicator=%s: %s", communicator_id, exc)
+            return 400, f"Invalid callback payload: {exc}\n"
+        except CallbackRejectedException as exc:
+            logger.warning("Rejected callback in communicator=%s: %s", communicator_id, exc)
+            return 403, f"Callback rejected: {exc}\n"
 
-        processed_callback.emit_processed(pending_request.ctx_id, parsed_output)
+        # Another valid callback or the timeout sweep may have completed the request while this one was checked.
+        if pending_request_store.pop(envelope.request_id) is None:
+            return CallbackHttpServerRuntime._unknown_request(envelope.request_id, communicator_id)
+
+        if isinstance(outcome, RemoteExecutionException):
+            error_callback.emit_executor_error(pending_request.ctx_id, outcome)
+        else:
+            processed_callback.emit_processed(pending_request.ctx_id, outcome)
         return 202, "accepted\n"
+
+    @staticmethod
+    def _validate_callback[OutputModelT: BaseModel](
+        *,
+        envelope: AsyncHttpNeuronResponseEnvelope,
+        ctx_id: ContextId,
+        output_model: type[OutputModelT],
+        callback_check: CommunicatorCallbackCheck[OutputModelT] | None,
+    ) -> OutputModelT | RemoteExecutionException:
+        """
+        Validate a callback for a pending request without completing it.
+
+        Returns:
+            The validated output, or the remote error the callback reports.
+
+        Raises:
+            ResponseInvalidException: The callback has neither output nor error.
+            ResponseValidationException: The output doesn't match the output model.
+            CallbackRejectedException: The callback check rejected the callback.
+
+        """
+        request_id = envelope.request_id
+        if envelope.error is not None:
+            if callback_check is not None:
+                raise CallbackRejectedException(
+                    f"Callback for request {request_id} reports an error, which the callback check can't verify."
+                )
+            return RemoteExecutionException(f"Remote returned error for request {request_id}: {envelope.error}")
+
+        if envelope.output is None:
+            raise ResponseInvalidException(f"Remote response for request {request_id} did not include output.")
+
+        try:
+            output = output_model.model_validate(envelope.output)
+        except ValidationError as exc:
+            raise ResponseValidationException(
+                f"Remote response validation failed for request {request_id}: {exc}"
+            ) from exc
+
+        if callback_check is not None:
+            callback_check.check(ctx_id, output)
+        return output
+
+    @staticmethod
+    def _unknown_request(request_id: RequestId, communicator_id: str) -> tuple[int, str]:
+        logger.warning(
+            "Unknown callback request_id=%s in communicator=%s; dropping callback.",
+            request_id,
+            communicator_id,
+        )
+        return 404, "Unknown request_id\n"
 
     def stop(self) -> None:
         """Stop the callback server and join the background server thread."""

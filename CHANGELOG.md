@@ -7,6 +7,13 @@
 - Replaced ambiguous per-source sink sets with explicit `Targets(primary=..., taps=...)` in the `nexus.v1` API.
   A primary keeps the existing context; every declared tap, including a sole tap, receives a distinct child context.
   Taps-only wiring does not dispatch the parent context.
+- `AsyncHttpNeuronCommunicator` completes a request only with a callback that passes validation. A callback with
+  no output or with output that fails the output model gets a `400` reply and the request keeps waiting until a valid
+  callback arrives or it times out; previously it ended the request with `ResponseInvalidException` or
+  `ResponseValidationException` on `processed`, so a malformed or forged callback could end a request and the real
+  neuron's callback got "unknown request id".
+- `PendingAsyncHttpRequestStore` has a new abstract `get(request_id)` method, which returns a pending request without
+  removing it. Custom stores must implement it.
 - `Flow.then(a, b)` and iterable named routes such as `then(ok=[a, b])` are no longer accepted. Migrate them to
   `then(a, taps=[b])`, `then(taps=[a, b])`, or `then(ok=Targets(primary=a, taps=[b]))` according to the intended roles.
 - `Pipes[source]` now returns `Targets[Sink]` instead of a raw sink set. Read `.primary` and `.taps` explicitly.
@@ -16,6 +23,11 @@
 
 ### Added
 
+- `AsyncHttpNeuronCommunicator(callback_check=...)` takes an optional `CallbackCheck`: a function that receives the
+  routed request (input and target neuron) and the callback's validated output, and raises
+  `CallbackRejectedException` to reject the callback, for example when it isn't signed by the target neuron's
+  hotkey. A rejected callback gets a `403` reply and the request keeps waiting for a valid one. With a check set,
+  callbacks that report an error are rejected too, since they can't be verified.
 - Opt-in idle-context expiry: `SubnetBuilder(context_ttl=...)` and `NexusValidator(settings, context_ttl=...)` complete and remove contexts that had no activity for longer than the TTL, so long-running validators no longer grow memory without bound. Activity is the context's creation, every log entry appended to it, and every release after use. The default `None` keeps every context as before. The TTL must exceed the longest gap between two uses of one context (retry delays, callback timeouts, gather windows). The cat-images demo uses a 3 hour TTL.
 - `ContextStorePersistence.release_context(ctx)` is called for every expired context. It is a no-op by default; `InMemoryContextStorePersistence` drops the context's log entries.
 - `ContextStore.expire_idle(ttl)` and an optional `clock` argument for `ContextStore.recover_from()`.

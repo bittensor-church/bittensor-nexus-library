@@ -37,7 +37,7 @@ from .callback_http_server_runtime import (
 )
 from .common import NormalizedHttpPath, format_host_for_url, normalize_http_path, validate_positive_timeout
 from .pending_requests import InMemoryPendingAsyncHttpRequestStore, PendingAsyncHttpRequestStore
-from .runtime_callbacks import CommunicatorErrorCallback, CommunicatorProcessedCallback
+from .runtime_callbacks import CommunicatorCallbackCheck, CommunicatorErrorCallback, CommunicatorProcessedCallback
 from .sender_loop_runtime import (
     SenderLoopRuntime,
     SenderLoopRuntimeConfig,
@@ -55,6 +55,16 @@ logger = get_logger(__name__)
 _ANY_HTTP_URL_ADAPTER = TypeAdapter(AnyHttpUrl)
 
 
+type CallbackCheck[InputModel: BaseModel, OutputModel: BaseModel] = Callable[[Routed[InputModel], OutputModel], None]
+"""
+Subnet-supplied check of a callback's validated output against the request it answers.
+
+Receives the routed request (the input sent and the neuron it was sent to) and the callback's validated output.
+Raise `CallbackRejectedException` to reject the callback, e.g. when the output isn't signed by the target neuron's
+hotkey. Called from the callback server thread, so it must be thread-safe.
+"""
+
+
 @dataclass(frozen=True)
 class HttpBindEndpoint:
     host: IPv4Address | IPv6Address
@@ -69,6 +79,9 @@ class AsyncHttpNeuronCommunicator[InputModel: BaseModel, OutputModel: BaseModel]
     and asynchronously resolves responses via a local callback endpoint.
     Response to the request is required to arrive relatively fast, as it only serves as an acknowledgement signal.
     The actual result is expected to be delivered to the callback endpoint at a later time.
+    A callback completes its request only when its output matches `output_model` and passes the optional
+    `callback_check`; a failing callback gets an error reply and the request keeps waiting until its timeout,
+    so a malformed or forged callback can't end a request that the real neuron may still complete.
     For each input, it serializes the payload as JSON, sends it to the neuron's address on
     `target_path`, and stores a pending request keyed by request id. The communicator binds
     a callback HTTP server on `callback_bind_ip:callback_port` and advertises callbacks
@@ -90,6 +103,7 @@ class AsyncHttpNeuronCommunicator[InputModel: BaseModel, OutputModel: BaseModel]
     callback_base_url: AnyHttpUrl
     pending_request_store: PendingAsyncHttpRequestStore
     async_pylon_client_provider: AsyncPylonClientProvider
+    callback_check: CallbackCheck[InputModel, OutputModel] | None
 
     def __init__(
         self,
@@ -107,6 +121,7 @@ class AsyncHttpNeuronCommunicator[InputModel: BaseModel, OutputModel: BaseModel]
         output_model: type[OutputModel],
         pending_request_store: PendingAsyncHttpRequestStore | None = None,
         async_pylon_client_provider: AsyncPylonClientProvider | None = None,
+        callback_check: CallbackCheck[InputModel, OutputModel] | None = None,
     ) -> None:
         """
         Initialize an async HTTP communicator instance.
@@ -138,6 +153,10 @@ class AsyncHttpNeuronCommunicator[InputModel: BaseModel, OutputModel: BaseModel]
                 omitted, the default store is created automatically.
             async_pylon_client_provider: Provider for the async Pylon client used to
                 send requests to miners. Defaults to ``EnvAsyncPylonClientProvider``.
+            callback_check: Optional check run on each callback's validated output, for example a signature
+                check against the target neuron's hotkey. A callback it rejects by raising
+                `CallbackRejectedException` doesn't complete the request. With a check set, callbacks that
+                report an error are rejected too, since they can't be verified; such requests time out.
 
         Raises:
             ActorMisconfiguredException: If timeouts are non-positive, max_in_flight
@@ -169,6 +188,7 @@ class AsyncHttpNeuronCommunicator[InputModel: BaseModel, OutputModel: BaseModel]
         self.callback_base_url = parsed_callback_base_url
         self.pending_request_store = pending_request_store or InMemoryPendingAsyncHttpRequestStore()
         self.async_pylon_client_provider = async_pylon_client_provider or DEFAULT_ASYNC_PYLON_CLIENT_PROVIDER
+        self.callback_check = callback_check
 
     @override
     def build_actor(self, *, pipe_to_bus: PipeToBus, context_store: ContextStore) -> Actor:
@@ -270,6 +290,7 @@ class AsyncHttpNeuronCommunicatorActor[InputModel: BaseModel, OutputModel: BaseM
                 pending_request_store=self.spec.pending_request_store,
                 processed_callback=processed_callback,
                 error_callback=error_callback,
+                callback_check=self._callback_check(),
             ),
             startup=CallbackHttpServerRuntimeStartup(
                 thread_name=f"AsyncHttpNeuronCommunicatorHTTP-{self.spec.id}",
@@ -293,6 +314,14 @@ class AsyncHttpNeuronCommunicatorActor[InputModel: BaseModel, OutputModel: BaseM
             startup=TimeoutSweepRuntimeStartup(
                 thread_name=f"AsyncHttpNeuronCommunicatorTimeout-{self.spec.id}",
             ),
+        )
+
+    def _callback_check(self) -> CommunicatorCallbackCheck[OutputModel] | None:
+        check = self.spec.callback_check
+        if check is None:
+            return None
+        return CommunicatorCallbackCheck[OutputModel](
+            check=lambda ctx_id, payload: check(self._load_input_from_context(ctx_id), payload),
         )
 
     def _report_request_result(self, ctx_id: ContextId, payload: OutputModel) -> None:
