@@ -182,6 +182,8 @@ storage under the hood.
 Recipe:
 
 - Miner is the executor, using neuron communicator
+- A callback completes its request only once it passes validation; a developer-provided callback check
+  (e.g. the miner's signature against the target hotkey) keeps forged callbacks from ending requests
 - Neuron router provides fresh axon info; developer-provided callback function acts as miner selection strategy
 - "payload_creator" prepares the task so it conforms to miner contract
 - "executor_result_converter" converts raw miner response for later processing and/or loopback to initiator

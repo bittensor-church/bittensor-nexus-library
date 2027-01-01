@@ -7,6 +7,7 @@ from nexus._internal.actors.executor_communicator import (
     AsyncHttpNeuronCommunicator,
     AsyncHttpNeuronCommunicatorActor,
     AsyncHttpNeuronService,
+    CallbackCheck,
     ExecutorCommunicator,
     HttpBindEndpoint,
     InMemoryPendingAsyncHttpRequestStore,
@@ -45,6 +46,7 @@ from nexus._internal.actors.rest_entry_point import RestEntryPoint, RestEntryPoi
 from nexus._internal.actors.timestamper import Timestamped, TimestamperActor, TimestamperNode
 from nexus._internal.utils.exceptions import (
     AsyncHttpNeuronCommunicatorException,
+    CallbackRejectedException,
     NeuronAddressInvalidException,
     RemoteExecutionException,
     RemoteRequestFailedException,
@@ -112,7 +114,9 @@ __all__ = [
     "AsyncHttpNeuronCommunicator",
     "AsyncHttpNeuronCommunicatorActor",
     "AsyncHttpNeuronCommunicatorException",
+    "CallbackRejectedException",
     "AsyncHttpNeuronService",
+    "CallbackCheck",
     "BatchedTaskInputOutput",
     "ExecutorCommunicator",
     "FileField",

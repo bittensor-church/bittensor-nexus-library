@@ -3,6 +3,7 @@ from typing import TYPE_CHECKING, Any
 
 from nexus._internal.utils.exceptions import (
     AsyncHttpNeuronCommunicatorException,
+    CallbackRejectedException,
     NeuronAddressInvalidException,
     RemoteExecutionException,
     RemoteRequestFailedException,
@@ -16,6 +17,7 @@ from nexus._internal.utils.exceptions import (
 from .async_http_neuron_communicator import (
     AsyncHttpNeuronCommunicator,
     AsyncHttpNeuronCommunicatorActor,
+    CallbackCheck,
     HttpBindEndpoint,
 )
 from .async_http_neuron_service import AsyncHttpNeuronService
@@ -70,9 +72,11 @@ __all__ = [
     "AsyncHttpNeuronCommunicator",
     "AsyncHttpNeuronCommunicatorActor",
     "AsyncHttpNeuronCommunicatorException",
+    "CallbackRejectedException",
     "AsyncHttpNeuronRequestEnvelope",
     "AsyncHttpNeuronResponseEnvelope",
     "AsyncHttpNeuronService",
+    "CallbackCheck",
     "CommunicatorActor",
     "ExecutorCommunicator",
     "ProcessedInput",

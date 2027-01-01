@@ -35,3 +35,15 @@ class CommunicatorErrorCallback:
     """
 
     emit_executor_error: Callable[[ContextId, NexusException], None]
+
+
+@dataclass(frozen=True)
+class CommunicatorCallbackCheck[Output: BaseModel]:
+    """
+    Check run on a callback's validated output before the callback completes its pending request.
+
+    Receives the request context id and the validated output. Raises `CallbackRejectedException` to reject the
+    callback; the request then keeps waiting for a valid callback until it times out.
+    """
+
+    check: Callable[[ContextId, Output], None]

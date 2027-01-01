@@ -25,7 +25,7 @@ class PendingAsyncHttpRequestStore(ABC):
 
     The store is shared by multiple runtimes:
     - sender runtime registers requests via ``put``
-    - callback runtime resolves them via ``pop``
+    - callback runtime looks them up via ``get`` and resolves them via ``pop`` once a callback passes its checks
     - timeout runtime removes overdue entries via ``pop_expired``
 
     Implementations must be safe for concurrent access from multiple threads.
@@ -34,6 +34,16 @@ class PendingAsyncHttpRequestStore(ABC):
     @abstractmethod
     def put(self, request: PendingAsyncHttpRequest) -> None:
         """Register a new pending request. Must fail if ``request_id`` already exists."""
+
+        pass
+
+    @abstractmethod
+    def get(self, request_id: RequestId) -> PendingAsyncHttpRequest | None:
+        """
+        Return the pending request for ``request_id`` without removing it.
+
+        Returns ``None`` when there is no matching entry (already completed, expired, or unknown).
+        """
 
         pass
 
@@ -72,6 +82,11 @@ class InMemoryPendingAsyncHttpRequestStore(PendingAsyncHttpRequestStore):
             if request.request_id in self._requests_by_id:
                 raise InternalFrameworkException(f"Duplicate pending request id: {request.request_id}")
             self._requests_by_id[request.request_id] = request
+
+    @override
+    def get(self, request_id: RequestId) -> PendingAsyncHttpRequest | None:
+        with self._lock:
+            return self._requests_by_id.get(request_id)
 
     @override
     def pop(self, request_id: RequestId) -> PendingAsyncHttpRequest | None:
